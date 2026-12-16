@@ -1,0 +1,5 @@
+PySide6>=6.5
+Pillow>=10.0
+numpy>=1.23
+pillow-heif>=0.13   # HEIC/HEIF (iPhone) photos
+rawpy>=0.18         # camera RAW files (optional; delete this line if it won't install)

@@ -1,0 +1,10 @@
+.venv/
+__pycache__/
+*.pyc
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+_removed_duplicates/
+testdata/
+.DS_Store
+Thumbs.db
