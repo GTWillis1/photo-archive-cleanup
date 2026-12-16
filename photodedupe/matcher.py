@@ -83,7 +83,7 @@ class Match:
 
 def confidence_label(score: float) -> str:
     if score >= 100:
-        return "Exact / pixel-identical"
+        return "Visually identical"
     if score >= 90:
         return "Near-identical"
     if score >= 75:
