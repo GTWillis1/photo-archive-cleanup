@@ -70,24 +70,27 @@ def _verify(a, aflat, b, bflat, orient: int, offsets: List[int]) -> Optional[Vid
     per = []
     for off in offsets:
         best = np.full(n, 64, dtype=np.int64)
+        fit = 0
         for delta in (-1, 0, 1):  # sampling grids are up to half a step apart
             j = t + off + delta
             ok = (j >= 0) & (j < m)
             d = _popcount(q[ok] ^ base[j[ok]]).astype(np.int64)
             best[ok] = np.minimum(best[ok], d)
+            if delta == 0:
+                fit = int(np.maximum(0, HIT_DIST + 1 - d).sum())  # exact alignment
         # demand sustained agreement: isolated lucky pictures don't count
         good = (best <= HIT_DIST) & useful
         win = np.ones(SAMPLE_FPS + 1)
         run = np.convolve(good, win, "same") >= np.convolve(useful, win, "same") * 0.6
-        per.append((good & run, best))
-    order = sorted(range(len(per)), key=lambda k: -per[k][0].sum())
-    main = order[0]
+        per.append((good & run, best, fit if (good & run).any() else -1))
+    main = max(range(len(per)), key=lambda k: per[k][2])
+    order = [main] + sorted((k for k in range(len(per)) if k != main), key=lambda k: -per[k][0].sum())
     covered = np.zeros(n, dtype=bool)
     dist = np.full(n, 64, dtype=np.int64)
     in_b = np.zeros(m, dtype=bool)
     cuts = 0
     for k in order:
-        good, best = per[k]
+        good, best, _ = per[k]
         new = good & ~covered
         if k != main and new.sum() < SAMPLE_FPS:  # each extra piece must add a second
             continue
