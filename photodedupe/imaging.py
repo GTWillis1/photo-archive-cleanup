@@ -217,7 +217,7 @@ def _exif_info(im: Image.Image) -> dict:
 # Worker entry point ----------------------------------------------------------
 def analyze_file(path: str) -> dict:
     """Read a file once, hash its bytes and compute perceptual hashes."""
-    rec = {"path": path, "error": None}
+    rec = {"path": path, "kind": "image", "error": None}
     try:
         st = os.stat(path)
         rec["size"] = st.st_size

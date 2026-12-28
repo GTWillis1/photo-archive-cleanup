@@ -10,10 +10,16 @@ import multiprocessing as mp
 import os
 import sqlite3
 import time
-from concurrent.futures import ProcessPoolExecutor, as_completed
-from typing import Callable, Iterable, List, Optional
+from collections import defaultdict, deque
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, ThreadPoolExecutor, wait
+from concurrent.futures.process import BrokenProcessPool
+from typing import Callable, Iterable, List, Optional, Sequence
 
 from .imaging import analyze_file, supported_extensions
+from .video import HAVE_VIDEO, VIDEO_EXTS, analyze_video, is_video
+
+IMAGE, VIDEO = "image", "video"
+ALL_KINDS = (IMAGE, VIDEO)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS files (
@@ -27,12 +33,24 @@ CREATE TABLE IF NOT EXISTS files (
 );
 CREATE INDEX IF NOT EXISTS files_sha ON files(sha);
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
+-- finished video comparisons, keyed by fingerprint so they survive moves/undo
+CREATE TABLE IF NOT EXISTS video_seen (key TEXT PRIMARY KEY, version INTEGER);
+CREATE TABLE IF NOT EXISTS video_links (
+    a TEXT, b TEXT, version INTEGER, link TEXT, PRIMARY KEY (a, b)
+);
 """
+
+# columns added after the first release: (name, SQL type)
+ADDED_COLUMNS = [
+    ("color", "BLOB"), ("kind", "TEXT"), ("duration", "REAL"), ("fps", "REAL"),
+    ("vcodec", "TEXT"), ("acodec", "TEXT"), ("bitrate", "INTEGER"), ("vfp", "BLOB"),
+]
 
 COLUMNS = [
     "path", "size", "mtime_ns", "sha", "width", "height", "format",
     "date_taken", "camera", "has_gps", "has_exif", "phash", "dhash",
-    "detail", "color", "error",
+    "detail", "color", "error", "kind", "duration", "fps", "vcodec", "acodec",
+    "bitrate", "vfp",
 ]
 
 
@@ -57,8 +75,10 @@ class Database:
         self.conn.execute("PRAGMA synchronous=NORMAL")
         self.conn.executescript(SCHEMA)
         have = {r[1] for r in self.conn.execute("PRAGMA table_info(files)")}
-        if "color" not in have:  # upgrade older index files
-            self.conn.execute("ALTER TABLE files ADD COLUMN color BLOB")
+        for name, sql_type in ADDED_COLUMNS:  # upgrade older index files
+            if name not in have:
+                self.conn.execute(f"ALTER TABLE files ADD COLUMN {name} {sql_type}")
+        self.conn.execute("UPDATE files SET kind='image' WHERE kind IS NULL")
         self.conn.commit()
 
     # meta key/value store
@@ -103,15 +123,34 @@ class Database:
         )
         self.conn.commit()
 
-    def all_rows(self) -> List[sqlite3.Row]:
-        return self.conn.execute("SELECT * FROM files ORDER BY path COLLATE NOCASE").fetchall()
+    def all_rows(self, kinds: Sequence[str] = ALL_KINDS) -> List[sqlite3.Row]:
+        marks = ",".join("?" for _ in kinds)
+        return self.conn.execute(
+            f"SELECT * FROM files WHERE kind IN ({marks}) ORDER BY path COLLATE NOCASE", tuple(kinds)
+        ).fetchall()
+
+    # finished video comparisons
+    def load_video_links(self, version: int):
+        seen = {r[0] for r in self.conn.execute("SELECT key FROM video_seen WHERE version=?", (version,))}
+        links = self.conn.execute("SELECT a, b, link FROM video_links WHERE version=?", (version,)).fetchall()
+        return seen, [tuple(r) for r in links]
+
+    def save_video_links(self, version: int, keys, links) -> None:
+        self.conn.executemany("INSERT OR REPLACE INTO video_links VALUES(?, ?, ?, ?)",
+                              [(a, b, version, link) for a, b, link in links])
+        self.conn.executemany("INSERT OR REPLACE INTO video_seen VALUES(?, ?)", [(k, version) for k in keys])
+        self.conn.commit()
 
 
 SKIP_DIRS = {"$recycle.bin", "system volume information", "@eadir", "#recycle", "__macosx"}
 
 
-def find_images(root: str, exclude: Iterable[str] = ()) -> List[str]:
-    exts = supported_extensions()
+def find_media(root: str, exclude: Iterable[str] = (), kinds: Sequence[str] = ALL_KINDS) -> List[str]:
+    exts = set()
+    if IMAGE in kinds:
+        exts |= supported_extensions()
+    if VIDEO in kinds and HAVE_VIDEO:
+        exts |= VIDEO_EXTS
     exclude = [os.path.realpath(e) for e in exclude if e]
     out = []
     root = os.path.normpath(os.path.abspath(root))
@@ -137,6 +176,122 @@ def find_images(root: str, exclude: Iterable[str] = ()) -> List[str]:
 ProgressFn = Callable[[int, int, str], None]
 
 
+def _hash_file(path: str) -> Optional[str]:
+    h = hashlib.blake2b(digest_size=20)
+    try:
+        with open(path, "rb") as f:
+            while True:
+                block = f.read(4 << 20)
+                if not block:
+                    return h.hexdigest()
+                h.update(block)
+    except OSError:
+        return None
+
+
+def _hash_same_size_videos(db: Database, progress, cancelled) -> None:
+    """Byte-compare videos only when sizes are equal: reading them all is slow."""
+    by_size = defaultdict(list)
+    for r in db.conn.execute("SELECT path, size, sha FROM files WHERE kind='video' AND size > 0"):
+        by_size[r["size"]].append(r)
+    todo = [r["path"] for g in by_size.values() if len(g) > 1 for r in g if not r["sha"]]
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        for n, (p, sha) in enumerate(zip(todo, ex.map(lambda p: None if cancelled() else _hash_file(p), todo)), 1):
+            if sha:
+                db.conn.execute("UPDATE files SET sha=? WHERE path=?", (sha, p))
+            if progress:
+                progress(n, len(todo), f"Checking same-size videos for exact copies… {n:,}/{len(todo):,}")
+    db.conn.commit()
+
+
+def _eta(seconds: float) -> str:
+    return f"{seconds:.0f}s" if seconds < 90 else f"{seconds / 60:.0f} min"
+
+
+def _crash_record(path: str) -> dict:
+    rec = {"path": path, "kind": VIDEO if is_video(path) else IMAGE,
+           "error": "decode error: this file crashes the decoder"}
+    try:
+        st = os.stat(path)
+        rec.update(size=st.st_size, mtime_ns=st.st_mtime_ns)
+    except OSError:
+        pass
+    return rec
+
+
+def _analyse(fn, todo, workers, label, db, stats, progress, cancelled) -> None:
+    """Run `fn` over `todo` in worker processes, saving results as they arrive.
+
+    A damaged file can crash a decoder and take its process down. The files in
+    flight at that moment are then retried one at a time to find the culprit.
+    """
+    total, t0, saved = len(todo), time.time(), time.time()
+    batch: List[dict] = []
+    queue, suspects = deque(todo), deque()
+    pending: dict = {}
+    n = 0
+
+    def pool():
+        return ProcessPoolExecutor(max_workers=workers, mp_context=mp.get_context("spawn"))
+
+    ex = pool()
+    try:
+        while True:
+            broken = False
+            while (queue or suspects) and len(pending) < (1 if suspects else workers * 4):
+                p = (suspects or queue).popleft()
+                try:
+                    pending[ex.submit(fn, p)] = p
+                except BrokenProcessPool:
+                    (suspects if suspects else queue).appendleft(p)
+                    broken = True
+                    break
+            if not pending and not broken:
+                break
+            finished = wait(pending, timeout=0.5, return_when=FIRST_COMPLETED)[0] if pending else ()
+            if cancelled():
+                # one long video can take minutes, so don't wait for it
+                for proc in list((getattr(ex, "_processes", None) or {}).values()):
+                    proc.terminate()
+                break
+            for fut in finished:
+                try:
+                    rec = fut.result()
+                except BrokenProcessPool:
+                    broken = True
+                    continue
+                pending.pop(fut)
+                n += 1
+                stats["analysed"] += 1
+                if rec.get("error"):
+                    stats["errors"] += 1
+                if "size" in rec:  # skip files that vanished
+                    batch.append(rec)
+            if broken:
+                hit = list(pending.values())
+                pending.clear()
+                ex.shutdown(wait=True, cancel_futures=True)
+                ex = pool()
+                if len(hit) == 1:
+                    batch.append(_crash_record(hit[0]))
+                    n += 1
+                    stats["errors"] += 1
+                else:
+                    suspects.extend(hit)
+            if batch and (len(batch) >= 200 or time.time() - saved > 3):
+                db.upsert_many([r for r in batch if "size" in r])
+                batch.clear()
+                saved = time.time()
+            if progress and finished and n:
+                rate = n / max(time.time() - t0, 1e-6)
+                speed = f"{rate:.0f}/s, " if rate >= 1 else ""
+                progress(n, total, f"Analysing {label}… {n:,}/{total:,}  ({speed}~{_eta((total - n) / rate)} left)")
+    finally:
+        ex.shutdown(wait=True, cancel_futures=True)
+        if batch:
+            db.upsert_many([r for r in batch if "size" in r])
+
+
 def scan(
     root: str,
     db: Database,
@@ -145,15 +300,16 @@ def scan(
     progress: Optional[ProgressFn] = None,
     cancelled: Callable[[], bool] = lambda: False,
     rescan: bool = False,
+    kinds: Sequence[str] = ALL_KINDS,
 ) -> dict:
-    """Index `root` into `db`. Returns a small stats dict."""
+    """Index the given kinds of file under `root` into `db`. Returns a stats dict."""
     t0 = time.time()
     if progress:
-        progress(0, 0, "Finding image files…")
-    paths = find_images(root, exclude)
+        progress(0, 0, "Finding files…")
+    paths = find_media(root, exclude, kinds)
     known = db.known()
     present = set(paths)
-    gone = [p for p in known if p not in present]
+    gone = [p for p in known if p not in present and (VIDEO if is_video(p) else IMAGE) in kinds]
     if gone:
         db.delete_paths(gone)
 
@@ -169,33 +325,16 @@ def scan(
         if known[p] != (st.st_size, st.st_mtime_ns):
             todo.append(p)
 
-    total = len(todo)
     stats = {"found": len(paths), "analysed": 0, "removed": len(gone), "errors": 0}
-    if total:
-        workers = workers or max(1, (os.cpu_count() or 2))
-        batch: List[dict] = []
-        ctx = mp.get_context("spawn")
-        with ProcessPoolExecutor(max_workers=workers, mp_context=ctx) as ex:
-            futs = [ex.submit(analyze_file, p) for p in todo]
-            for n, fut in enumerate(as_completed(futs), 1):
-                if cancelled():
-                    ex.shutdown(wait=False, cancel_futures=True)
-                    break
-                rec = fut.result()
-                if rec.get("error"):
-                    stats["errors"] += 1
-                if "size" in rec:  # skip files that vanished
-                    batch.append(rec)
-                if len(batch) >= 200:
-                    db.upsert_many(batch)
-                    batch.clear()
-                if progress and (n % 10 == 0 or n == total):
-                    el = time.time() - t0
-                    rate = n / el if el else 0
-                    eta = (total - n) / rate if rate else 0
-                    progress(n, total, f"Analysing images… {n:,}/{total:,}  ({rate:.0f}/s, ~{eta:.0f}s left)")
-                stats["analysed"] = n
-        if batch:
-            db.upsert_many(batch)
+    workers = workers or max(1, (os.cpu_count() or 2))
+    images = [p for p in todo if not is_video(p)]
+    videos = [p for p in todo if is_video(p)]
+    if images:
+        _analyse(analyze_file, images, workers, "images", db, stats, progress, cancelled)
+    if videos and not cancelled():
+        # each video decoder uses two threads
+        _analyse(analyze_video, videos, max(1, workers // 2), "videos", db, stats, progress, cancelled)
+    if VIDEO in kinds and not cancelled():
+        _hash_same_size_videos(db, progress, cancelled)
     stats["seconds"] = time.time() - t0
     return stats

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Photo Dedupe: find duplicate / near-duplicate photos and review them.
+"""Photo Dedupe: find duplicate / near-duplicate photos and videos and review them.
 
     python dedupe.py "D:\\Family Photos"
     python dedupe.py "D:\\Family Photos" --report dupes.csv   (no GUI)
@@ -10,7 +10,7 @@ import sys
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Find and review duplicate photos.")
+    ap = argparse.ArgumentParser(description="Find and review duplicate photos and videos.")
     ap.add_argument("folder", nargs="?", help="Photo library folder (prompted if omitted)")
     ap.add_argument("--db", help="Index database file (default: in your user app-data folder)")
     ap.add_argument("--holding-dir", help="Where removed files are moved (default: <folder>/_removed_duplicates)")
@@ -22,6 +22,8 @@ def main() -> int:
     ap.add_argument("--max-distance", type=int, metavar="N",
                     help="Candidate search depth: max perceptual-hash distance 4-24 (default 16). "
                          "Higher finds more heavily edited copies but takes longer")
+    ap.add_argument("--media", choices=["photos", "videos", "both"],
+                    help="What to compare (default: both for --report; last used in the app)")
     args = ap.parse_args()
 
     if args.report:
@@ -31,11 +33,12 @@ def main() -> int:
         return write_report(args.folder, args.report, args.db, args.holding_dir,
                             args.workers, args.rescan,
                             50 if args.min_confidence is None else args.min_confidence,
-                            args.max_distance or 16)
+                            args.max_distance or 16,
+                            {"photos": ("image",), "videos": ("video",)}.get(args.media, ("image", "video")))
 
     from photodedupe.gui import run_gui
     return run_gui(args.folder, args.db, args.holding_dir, args.workers, args.rescan,
-                   args.min_confidence, args.max_distance)
+                   args.min_confidence, args.max_distance, args.media)
 
 
 if __name__ == "__main__":

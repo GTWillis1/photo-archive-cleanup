@@ -15,6 +15,8 @@ from typing import Callable, Dict, List, Optional
 import numpy as np
 
 from .imaging import ORIENT_NAMES, _variants
+from .video import unpack_fingerprint
+from .videomatch import VideoLink, find_links, fingerprint_key
 
 DEFAULT_MAX_DIST = 16   # candidate search depth: max pHash distance considered
 MAX_MAX_DIST = 24
@@ -46,6 +48,7 @@ class Match:
     orient: int     # index into ORIENT_NAMES
     exact: bool     # byte-for-byte identical file
     cdist: Optional[float] = None  # colour difference (None: one is B&W / unknown)
+    video: Optional[VideoLink] = None  # set for videos: which footage is shared
 
     @property
     def color_differs(self) -> bool:
@@ -66,6 +69,8 @@ class Match:
         """
         if self.exact:
             return 100.0
+        if self.video:
+            return self.video.score
         return max(0.0, 100.0 * (1.0 - self.distance / 32.0))
 
     @property
@@ -74,6 +79,9 @@ class Match:
             return "Exact copy"
         if self.color_differs:
             return "Similar, colours differ"
+        if self.video and self.video.relation != "full":
+            return {"a_in_b": "Longer version", "b_in_a": "Trimmed clip",
+                    "partial": "Shares footage"}[self.video.relation]
         return confidence_label(self.score)
 
     @property
@@ -106,6 +114,8 @@ class Matcher:
         self.detail = np.zeros(n, dtype=np.float64)
         self.active = np.ones(n, dtype=bool)
         self.sha = [r["sha"] for r in rows]
+        self.vfp = [r.get("vfp") for r in rows]
+        self.duration = [r.get("duration") or 0.0 for r in rows]
         for i, r in enumerate(rows):
             if r["phash"] is not None and r["dhash"] is not None:
                 self.ph[i] = np.frombuffer(r["phash"], dtype=np.uint64)
@@ -129,7 +139,8 @@ class Matcher:
         return float(np.sqrt(((a - bv) ** 2).sum(axis=-1)).mean())
 
     def build(self, progress: Optional[Callable[[int, int], None]] = None,
-              workers: Optional[int] = None) -> int:
+              workers: Optional[int] = None, db=None,
+              cancelled: Callable[[], bool] = lambda: False) -> int:
         """Find every candidate pair up to self.max_dist. Returns pair count."""
         n = self.n
         self.pairs = defaultdict(list)
@@ -190,12 +201,46 @@ class Matcher:
                         else:  # exact copy: keep orientation info anyway
                             found[(i, j)].orient = o
 
+        self._add_videos(found, progress, db, cancelled)
+
         for (i, j), mt in found.items():
+            if mt.video:
+                self.pairs[i].append(mt)
+                self.pairs[j].append(Match(i, mt.pdist, mt.ddist, _INVERSE[mt.orient], mt.exact,
+                                           None, mt.video.reversed(_INVERSE)))
+                continue
             if not mt.exact:
                 mt.cdist = self.color_distance(i, j, mt.orient)
             self.pairs[i].append(mt)
             self.pairs[j].append(Match(i, mt.pdist, mt.ddist, _INVERSE[mt.orient], mt.exact, mt.cdist))
         return len(found)
+
+    def _add_videos(self, found, progress, db, cancelled) -> None:
+        by_key = defaultdict(list)
+        blobs = {}
+        for i, blob in enumerate(self.vfp):
+            if blob:
+                k = fingerprint_key(blob)
+                by_key[k].append(i)
+                blobs[k] = blob
+
+        def add(i, j, link):  # link describes i relative to j
+            if i > j:
+                i, j, link = j, i, link.reversed(_INVERSE)
+            exact = (i, j) in found
+            found[(i, j)] = Match(j, round(link.dist), 0, _INVERSE[link.orient], exact, None, link)
+
+        for k, idxs in by_key.items():  # identical fingerprints
+            if len(idxs) > 1:
+                blank = unpack_fingerprint(blobs[k])[1].all()
+                for x, i in enumerate(idxs):
+                    for j in idxs[x + 1:]:
+                        if not blank or (i, j) in found:
+                            add(i, j, VideoLink(0.0, 0.0, self.duration[i], 1.0, 1.0, 0.0, 1, 0))
+        for (a, b), link in find_links(blobs, db, progress, cancelled).items():
+            for i in by_key[a]:
+                for j in by_key[b]:
+                    add(i, j, link)
 
     def matches(self, i: int, min_confidence: float) -> List[Match]:
         """Active matches of image i with confidence >= min_confidence, best first."""
