@@ -1,13 +1,16 @@
 # Photo Archive Cleanup
 
-A desktop tool for finding duplicate and near-duplicate photos in a large
-family photo collection, then reviewing them side by side.
+A desktop tool for finding duplicate and near-duplicate photos and videos in a
+large family collection, then reviewing them side by side.
 
 It finds copies that are **byte-identical**, **re-compressed**, **resized**,
 **converted to another format** (JPEG ↔ PNG ↔ HEIC ↔ WebP…), **rotated or
 mirrored**, **converted to black & white**, **slightly brightened** or
 **lightly cropped** (about 3%). These are the usual leftovers from uploading
 photos somewhere and downloading them again.
+
+It also finds **videos** that share footage: full copies, re-encoded or resized
+copies, and clips that were trimmed, cut or had something added.
 
 ```
 ┌──────────────────┬──────────────────────┬──────────────────┐
@@ -43,6 +46,15 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 .venv/bin/python dedupe.py "/path/to/photos"
 ```
 
+**Updating from the photo-only version?** Get the new files, then run
+`setup.bat` again to install video support. Your existing cache and "done"
+marks are kept.
+
+## Photos, videos or both
+
+Choose what to go through with **Compare** at the top left. Videos are only
+scanned once you pick *Videos* or *Both*. Each choice remembers its own place.
+
 ## Keyboard shortcuts
 
 | Key | Action |
@@ -56,11 +68,14 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 | **Enter** or **M** | Mark the current image and its matches as **done**, then go to the next one |
 | **Ctrl+Z** | Undo the last remove or mark-done (multi-level) |
 | **E** / **Shift+E** | Show the selected match or the current image in Explorer |
+| **P** | Videos: play / pause both |
+| **,** / **.** | Videos: jump back / forward 5 seconds (with **Shift**: ½ second) |
+| **S** | Videos: switch the sound between current, match and off |
 | **[** / **]** | Lower / raise the minimum confidence by 5% |
 | **F1** / **H** | Help |
 
 Every action also has a button. Double-click an image to open it in your
-normal viewer.
+normal viewer. If a video can't play in the app, that is the fallback.
 
 By default, navigation **skips images that have no duplicates** and **images
 already marked done**. You can untick either option in the toolbar to step
@@ -138,9 +153,39 @@ which copy to keep, in this order: higher resolution → has the original camera
 EXIF → larger file (less compression) → older modified date. It is only a
 hint; you decide.
 
+## Videos
+
+The tool compares what the picture looks like 8 times per second, so a trimmed
+clip is recognised wherever it sits in the longer video. Each match says how
+the two relate:
+
+* *Visually identical / Near-identical / …*: the same video from start to end.
+* *Trimmed clip*: the match is only part of the current video.
+* *Longer version*: the match contains the current video, plus more.
+* *Shares footage*: each has something the other doesn't, for example an added
+  title or a different cut.
+
+The comparison pane shows which part is shared, plus duration, codec, bitrate
+and sound. **Play** runs both videos together, lined up on the shared footage;
+the timeline follows the current video, and a clip waits for its place in it.
+**Remove all matches** asks first if a match has footage the current video lacks.
+
+On the synthetic test set (10 scenes × 22 kinds of copy), all 221 copies were
+found at 50% confidence with no wrong matches. Real footage will vary: two
+recordings of the same still scene, for example, can look alike.
+
+The first video scan has to decode every video, so it takes much longer than
+photos, especially for 4K. You can cancel it; finished videos are kept, and the
+next scan picks up from there. Sound is not compared, and sped-up, slowed-down
+or heavily cropped videos may be missed.
+
 ## Supported formats
 
-JPEG, PNG, HEIC/HEIF (iPhone), AVIF, WebP, TIFF, BMP, GIF, PSD (flattened),
+**Video:** MP4, M4V, MOV, AVI, WMV, ASF, MPG/MPEG, VOB, MTS/M2TS, TS, MOD/TOD,
+MKV, WebM, FLV, 3GP, OGV, DV, RM/RMVB and others, using a bundled decoder.
+Copy-protected files can't be read.
+
+**Photos:** JPEG, PNG, HEIC/HEIF (iPhone), AVIF, WebP, TIFF, BMP, GIF, PSD (flattened),
 JPEG 2000, and camera RAW (CR2/CR3, NEF, ARW, DNG, ORF, RW2, RAF, PEF…) through
 `rawpy`. If `rawpy` won't install, delete its line from `requirements.txt` and
 RAW files are skipped. Files that can't be decoded still take part in
@@ -151,11 +196,12 @@ exact-copy matching.
 ```
 python dedupe.py [folder] [--min-confidence PCT] [--max-distance N]
                  [--holding-dir DIR] [--workers N] [--rescan] [--db FILE]
-                 [--report out.csv]
+                 [--media photos|videos|both] [--report out.csv]
 ```
 
 * `--report out.csv` indexes the folder and writes every duplicate pair to a
   CSV, with no GUI.
+* `--media photos|videos|both` chooses what to compare.
 * `--rescan` re-reads every file and ignores the cache.
 * The cache lives in `%LOCALAPPDATA%\photo-dedupe\` (or `~/.photo-dedupe/`).
 
@@ -168,7 +214,7 @@ If something goes wrong when using `run.bat`, which hides the console, run
   low or be missed. Try a lower minimum confidence or a higher search depth.
 * Bursts and re-takes of the same scene can look like duplicates at low
   confidence settings. Check the side-by-side view before removing.
-* Videos are not handled.
+* Photos are never compared with videos.
 
 ## Development
 
@@ -176,9 +222,15 @@ If something goes wrong when using `run.bat`, which hides the console, run
 python tests/make_testset.py "<folder of source photos>" testdata/library
 python tests/evaluate.py testdata/library        # recall / false-positive table
 python tests/gui_smoke.py testdata/library shots # drives the GUI with key presses
+
+python tests/test_index.py                       # scanning and cache checks
+python tests/make_videoset.py "<source photos>" testdata/videos  # needs ffmpeg
+python tests/evaluate_videos.py testdata/videos
+python tests/gui_video_smoke.py testdata/library testdata/videos shots
 ```
 
 Code layout: `photodedupe/imaging.py` (decoding, hashing, metadata),
 `index.py` (scanning + SQLite cache), `matcher.py` (all-pairs comparison,
-confidence), `actions.py` (safe removal + undo), `gui.py` (Qt window),
+confidence), `video.py` (video decoding and fingerprints), `videomatch.py`
+(shared footage), `player.py` (playback), `actions.py` (safe removal + undo), `gui.py` (Qt window),
 `report.py` (CSV mode).
